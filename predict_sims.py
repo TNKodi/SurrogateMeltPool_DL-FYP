@@ -83,8 +83,32 @@ class Surrogate:
 
 # %% Metrics and plots
 def iou(a, b):
-    u = np.logical_or(a, b).sum((1, 2))
-    return np.where(u > 0, np.logical_and(a, b).sum((1, 2))/np.maximum(u, 1), np.nan)
+    ax = tuple(range(1, a.ndim))
+    u = np.logical_or(a, b).sum(ax)
+    return np.where(u > 0, np.logical_and(a, b).sum(ax)/np.maximum(u, 1), np.nan)
+
+
+def frame_max(T):
+    return T.reshape(len(T), -1).max(1)
+
+
+def views(info, T_ref):
+    """
+    2D views to plot: the field itself (2D models), or for 3D (nz, ny, nx)
+    fields the top surface and a lengthwise (x-z) section through the hottest y
+    -> [(name, slicer, extent, origin, y label)]
+    """
+    shape = info['shape']
+    ny, nx = shape[-2:]
+    top_ext = [0, nx*info['dx']*1e3, 0, ny*info['dy']*1e3]
+    if len(shape) == 2:
+        return [('', lambda F: F, top_ext, 'lower', 'y [mm]')]
+    y_hot = int(np.argmax(T_ref[:, 0].max(axis=(0, 2))))
+    nz = shape[0]
+    sec_ext = [0, nx*info['dx']*1e3, nz*info['dz']*1e3, 0]
+    return [('_top', lambda F: F[:, 0], top_ext, 'lower', 'y [mm]'),
+            ('_section', lambda F: F[:, :, y_hot, :], sec_ext, 'upper',
+             f'depth [mm]\n(y = {y_hot*info["dy"]*1e3:.2f} mm)')]
 
 
 def compare_run(sur, run, meta, cache_dir):
@@ -101,22 +125,43 @@ def compare_run(sur, run, meta, cache_dir):
         'rmse_K': float(np.sqrt((err**2).mean())),
         'rmse_hot_K': float(np.sqrt((err[hot]**2).mean())) if hot.any() else None,
         'max_abs_err_K': float(np.abs(err).max()),
-        'peak_T_err_K': float(np.abs(T_pred.max((1, 2)) - T.max((1, 2))).mean()),
+        'peak_T_err_K': float(np.abs(frame_max(T_pred) - frame_max(T)).mean()),
         'iou_melt': float(np.nanmean(iou(T > melt, T_pred > melt)))
         if ((T > melt).any() or (T_pred > melt).any()) else None,
     }
     return times, T, T_pred, stats
 
 
-def plot_run(times, T, T_pred, info, title, save):
+def plot_fields(times, T, T_pred, info, title, save):
+    """one figure per view (2D: one, 3D: top surface and depth section)"""
+    saved = []
+    for suffix, cut, ext, origin, ylabel in views(info, T_pred if T is None else T):
+        path = Path(save)
+        path = path.with_name(path.stem + suffix + path.suffix)
+        plot_run(times, None if T is None else cut(T), cut(T_pred), info, title, path,
+                 ext, origin, ylabel)
+        saved.append(path)
+    return saved
+
+
+def fmt_time(t, end):
+    return f'{t*1e3:.1f} ms' if end < 1 else f'{t:.3f} s'
+
+
+def plot_run(times, T, T_pred, info, title, save, ext=None, origin='lower',
+             ylabel='y [mm]'):
     """rows: simulation, CNN, error (only the CNN row when T is None)"""
     he, end = info['heating_time'], times[-1]
     wanted = [he/6, he/2, 5*he/6, he, he + (end - he)/4, end]
     idx = sorted({int(np.argmin(np.abs(times - w))) for w in wanted})
-    ny, nx = info['shape']
-    ext = [0, nx*info['dx']*1e3, 0, ny*info['dy']*1e3]
+    if ext is None:
+        ny, nx = info['shape'][-2:]
+        ext = [0, nx*info['dx']*1e3, 0, ny*info['dy']*1e3]
+    # depth sections are thin: stretch them vertically so they stay readable
+    aspect = 'auto' if origin == 'upper' else 'equal'
     vmax = max((T_pred if T is None else T).max(), 400)
-    temp = dict(origin='lower', extent=ext, cmap='jet', vmin=info['ambient'], vmax=vmax)
+    temp = dict(origin=origin, extent=ext, cmap='jet', vmin=info['ambient'], vmax=vmax,
+                aspect=aspect)
     if T is None:
         rows = [('CNN', T_pred)]
     else:
@@ -130,16 +175,16 @@ def plot_run(times, T, T_pred, info, title, save):
     for k, (lbl, F) in enumerate(rows):
         for j, i in enumerate(idx):
             if lbl == 'Error':
-                im_err = ax[k, j].imshow(F[i], origin='lower', extent=ext,
+                im_err = ax[k, j].imshow(F[i], origin=origin, extent=ext, aspect=aspect,
                                          cmap='seismic', vmin=-emax, vmax=emax)
                 rmse = np.sqrt((F[i]**2).mean())
                 ax[k, j].set_xlabel(f'x [mm]\nRMSE {rmse:.1f} K', fontsize=9)
             else:
                 im_T = ax[k, j].imshow(F[i], **temp)
-        ax[k, 0].set_ylabel(f'{lbl}\ny [mm]', fontsize=10)
+        ax[k, 0].set_ylabel(f'{lbl}\n{ylabel}', fontsize=9)
     for j, i in enumerate(idx):
         state = 'laser on' if times[i] <= he + 1e-9 else 'cooling'
-        ax[0, j].set_title(f't = {times[i]:.3f} s ({state})', fontsize=10)
+        ax[0, j].set_title(f't = {fmt_time(times[i], end)} ({state})', fontsize=10)
     n_T = 1 if T is None else 2
     fig.colorbar(im_T, ax=ax[:n_T].ravel().tolist(), label='T [K]', fraction=0.02)
     if T is not None:
@@ -149,9 +194,11 @@ def plot_run(times, T, T_pred, info, title, save):
     plt.close(fig)
 
 
-def evaluate(model_dir, runs, cache_dir, masked=True, plot=True):
+def evaluate(model_dir, runs, cache_dir, masked=True, plot=True, fig_dir=None):
     meta = load_meta(cache_dir)
     sur = Surrogate(model_dir, masked=masked)
+    fig_dir = Path(fig_dir or model_dir)
+    fig_dir.mkdir(parents=True, exist_ok=True)
     results = {}
     for run in runs:
         times, T, T_pred, stats = compare_run(sur, run, meta, cache_dir)
@@ -159,13 +206,14 @@ def evaluate(model_dir, runs, cache_dir, masked=True, plot=True):
         if plot:
             p = meta['runs'][run]['params']
             _, he, total = run_timing(meta, run)
-            info = {**{k: meta[k] for k in ('ambient', 'shape', 'dx', 'dy')},
+            info = {**{k: meta.get(k) for k in ('ambient', 'shape', 'dx', 'dy', 'dz')},
                     'heating_time': he}
-            plot_run(times, T, T_pred, info,
-                     f"{run}  v={p['velocity']*1e3:.3f} mm/s  "
-                     f"P={[round(s[3]) for s in p['spots']]} W  "
-                     f"heating {he:g} of {total:g} s   RMSE={stats['rmse_K']:.1f} K",
-                     Path(model_dir)/f'compare_{run}.png')
+            plot_fields(times, T, T_pred, info,
+                        f"{run}  v={p['velocity']*1e3:.3f} mm/s  "
+                        f"P={[round(s[3]) for s in p['spots']]} W  "
+                        f"heating {fmt_time(he, total)} of {fmt_time(total, total)}   "
+                        f"RMSE={stats['rmse_K']:.1f} K",
+                        fig_dir/f'compare_{run}.png')
     return results
 
 
@@ -281,8 +329,11 @@ def check_inputs(params, norm, train_vels):
 
 def check_config_settings(fixed, meta):
     """grid / ambient must match the training data (they are not model inputs)"""
-    trained = {'length': meta['shape'][1]*meta['dx'], 'width': meta['shape'][0]*meta['dy'],
-               'dx': meta['dx'], 'dy': meta['dy'], 'ambient_temp': meta['ambient']}
+    pool = meta.get('pool', 1)  # 3D caches may be block-averaged
+    ny, nx = meta.get('original_shape', meta['shape'])[-2:]
+    dx, dy = meta['dx']/pool, meta['dy']/pool
+    trained = {'length': nx*dx, 'width': ny*dy, 'dx': dx, 'dy': dy,
+               'ambient_temp': meta['ambient']}
     for k, v in trained.items():
         if not np.isclose(fixed[k], v):
             print(f'WARNING: {k} = {fixed[k]:g} in this config, but all training '
@@ -303,21 +354,24 @@ def predict_and_save(sur, params, info, title, out, plot, times):
     dt = time.time() - t0
     np.save(out, T.astype(np.float32))
 
-    melt, cell = info['melt_pool_temp'], info['dx']*info['dy']*1e6  # mm^2
-    he = params['heating_time']
-    print(f"\n{'time [s]':>9s} {'laser':>6s} {'peak T [K]':>11s} "
-          f"{f'area > {melt:g} K [mm^2]':>23s}")
-    for target in sorted(set(np.arange(0, times[-1] + 1e-9, 0.25)) | {he, times[-1]}):
+    melt, he, end = info['melt_pool_temp'], params['heating_time'], times[-1]
+    is3d = T.ndim == 4
+    # melted area (2D, mm^2) or volume (3D, mm^3)
+    cell = info['dx']*info['dy']*1e6*(info['dz']*1e3 if is3d else 1)
+    what = f"{'volume' if is3d else 'area'} > {melt:g} K [mm^{3 if is3d else 2}]"
+    step_tab = 0.25 if end >= 1 else end/8
+    print(f"\n{'time':>10s} {'laser':>6s} {'peak T [K]':>11s} {what:>26s}")
+    for target in sorted(set(np.arange(0, end + 1e-12, step_tab)) | {he, end}):
         i = int(np.argmin(np.abs(times - target)))
-        print(f"{times[i]:9.2f} {'on' if times[i] <= he + 1e-9 else 'off':>6s} "
-              f"{T[i].max():11.0f} {(T[i] > melt).sum()*cell:23.3f}")
+        print(f"{fmt_time(times[i], end):>10s} {'on' if times[i] <= he + 1e-9 else 'off':>6s} "
+              f"{T[i].max():11.0f} {(T[i] > melt).sum()*cell:26.5f}")
     step = times[1] - times[0] if len(times) > 1 else 0
-    print(f'\npredicted {len(T)} time steps (dt = {step:g} s, t = 0 to {times[-1]:g} s, '
+    print(f'\npredicted {len(T)} time steps (dt = {step:g} s, t = 0 to {end:g} s, '
           f'laser on until {he:g} s) in {dt:.2f} s')
-    print(f'temperature history [K], shape {T.shape} (time, y, x), '
+    print(f"temperature history [K], shape {T.shape} ({'time, z, y, x' if is3d else 'time, y, x'}), "
           f'{Path(out).stat().st_size/2**20:.0f} MB: {Path(out).resolve()}')
-    plot_run(times, None, T, {**info, 'heating_time': he}, title, plot)
-    print(f'figure: {Path(plot).resolve()}')
+    for p in plot_fields(times, None, T, {**info, 'heating_time': he}, title, plot):
+        print(f'figure: {p.resolve()}')
 
 
 def main():

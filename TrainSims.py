@@ -167,8 +167,13 @@ def main():
         out_dir = out_dir.with_name(f"{name}_{time.strftime('%Y%m%d_%H%M%S')}")
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    train_runs, val_runs = get_train_val(list(meta['runs']), args.val_frac,
-                                         args.seed, args.val_runs)
+    test_runs = []
+    if 'split' in meta and not args.val_runs:
+        # fixed train / val / test split from make_split.py
+        train_runs, val_runs, test_runs = (meta['split'][s] for s in ('train', 'val', 'test'))
+    else:
+        train_runs, val_runs = get_train_val(list(meta['runs']), args.val_frac,
+                                             args.seed, args.val_runs)
     train_ds = SimDataset(args.cache, meta, train_runs, args.t_stride)
     val_ds = SimDataset(args.cache, meta, val_runs)
     kw = dict(batch_size=args.batch_size, num_workers=args.workers,
@@ -183,7 +188,10 @@ def main():
     print(f'train: {len(train_runs)} runs, {len(train_ds)} frames, '
           f'v={vel(train_runs)} mm/s, heating={heat(train_runs)} s')
     print(f'val  : {len(val_runs)} runs, {len(val_ds)} frames, '
-          f'v={vel(val_runs)} mm/s, heating={heat(val_runs)} s -> {val_runs}')
+          f'v={vel(val_runs)} mm/s, heating={heat(val_runs)} s')
+    if test_runs:
+        print(f'test : {len(test_runs)} runs (held out, evaluated only at the end)')
+    print(f"grid: {meta['shape']} | batch size {args.batch_size}")
 
     model_kwargs = dict(in_features=n_inputs(meta['n_spots']),
                         out_shape=tuple(meta['shape']),
@@ -192,6 +200,7 @@ def main():
     timings = [run_timing(meta, r) for r in train_runs]
     norm = {**{k: meta[k] for k in ('ambient', 'T_max', 'feature_ranges', 'n_spots',
                                     'shape', 'melt_pool_temp', 'dx', 'dy')},
+            'dz': meta.get('dz'),
             # time inputs: t, laser on, time since off (laser on from t = 0)
             'time_encoding': 'seconds', 'time_scale': time_scale(meta),
             'train_heating_times': sorted({h for _, h, _ in timings}),
@@ -200,7 +209,8 @@ def main():
             'dt': Counter(si for si, _, _ in timings).most_common(1)[0][0]}
     extra = {'model_kwargs': model_kwargs, 'norm': norm}
     cfg = {**{k: v for k, v in vars(args).items()}, 'train_runs': train_runs,
-           'val_runs': val_runs, 'model_kwargs': model_kwargs, 'norm': norm}
+           'val_runs': val_runs, 'test_runs': test_runs,
+           'model_kwargs': model_kwargs, 'norm': norm}
     with open(out_dir/'train_config.json', 'w') as f:
         json.dump(cfg, f, indent=1, default=str)
 
@@ -221,16 +231,24 @@ def main():
         train_stage('mtcnn', Generator2d(**model_kwargs).to(Device), loaders,
                     args, extra, out_dir, masker=masker)
 
-    # evaluation of the saved checkpoints on the validation runs
+    # evaluation of the saved checkpoints on the validation (and test) runs
     masked = (out_dir/'mtcnn.pt').exists()
-    print(f'\nValidation metrics ({"MT-CNN" if masked else "T-CNN"}):')
-    res = evaluate(out_dir, val_runs, args.cache, masked=masked)
-    for run, s in res.items():
-        print(f"{run}: RMSE {s['rmse_K']:.1f} K | RMSE(hot) "
-              f"{s['rmse_hot_K'] or float('nan'):.1f} K | peak-T err "
-              f"{s['peak_T_err_K']:.1f} K | max err {s['max_abs_err_K']:.0f} K")
-    with open(out_dir/'val_metrics.json', 'w') as f:
-        json.dump(res, f, indent=1)
+    for name, runs in (('val', val_runs), ('test', test_runs)):
+        if not runs:
+            continue
+        print(f'\n{name} metrics ({"MT-CNN" if masked else "T-CNN"}):')
+        res = evaluate(out_dir, runs, args.cache, masked=masked,
+                       fig_dir=out_dir/f'figures_{name}')
+        for run, s in res.items():
+            print(f"{run}: RMSE {s['rmse_K']:.1f} K | RMSE(hot) "
+                  f"{s['rmse_hot_K'] or float('nan'):.1f} K | peak-T err "
+                  f"{s['peak_T_err_K']:.1f} K | max err {s['max_abs_err_K']:.0f} K")
+        keys = ('rmse_K', 'rmse_hot_K', 'peak_T_err_K')
+        mean = {k: float(np.mean([s[k] for s in res.values() if s[k] is not None]))
+                for k in keys}
+        print(f"{name} mean: " + ' | '.join(f'{k} {v:.1f}' for k, v in mean.items()))
+        with open(out_dir/f'{name}_metrics.json', 'w') as f:
+            json.dump({'mean': mean, 'runs': res}, f, indent=1)
     print(f'\nSaved checkpoints, curves and comparison figures in {out_dir}')
 
 

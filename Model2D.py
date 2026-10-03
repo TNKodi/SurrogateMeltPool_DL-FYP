@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """
-2D version of Generator3d (Model.py) for single-layer laser heating simulations.
+Generator3d (Model.py) generalized to any number of inputs and to 2D
+(single-layer) or 3D output grids; the number of dimensions follows out_shape.
 """
 import math
 
@@ -15,21 +16,27 @@ UP_TYPES = {
 }
 
 
-def upsample(c_in, c_out, up_kwargs, act=nn.LeakyReLU):
+def upsample(c_in, c_out, up_kwargs, act=nn.LeakyReLU, dims=2):
 
+    conv = nn.Conv3d if dims == 3 else nn.Conv2d
     if 'mode' in up_kwargs:
+        kw = dict(up_kwargs)
+        if dims == 3 and kw['mode'] == 'bilinear':
+            kw['mode'] = 'trilinear'
         layers = [
-            nn.Upsample(**up_kwargs),
-            nn.Conv2d(c_in, c_out, 3, padding='same', padding_mode='replicate')
+            nn.Upsample(**kw),
+            conv(c_in, c_out, 3, padding='same', padding_mode='replicate')
         ]
     else:
-        layers = [nn.ConvTranspose2d(c_in, c_out, **up_kwargs)]
+        tconv = nn.ConvTranspose3d if dims == 3 else nn.ConvTranspose2d
+        layers = [tconv(c_in, c_out, **up_kwargs)]
 
     layers += [act()]
     return nn.Sequential(*layers)
 
 
 class Generator2d(nn.Module):
+    """T-CNN / M-CNN; out_shape (ny, nx) gives a 2D, (nz, ny, nx) a 3D model"""
 
     def __init__(self, in_features=18, out_shape=(200, 500),
                  fc_hiddens=(),
@@ -39,6 +46,7 @@ class Generator2d(nn.Module):
                  ):
 
         super().__init__()
+        dims = len(out_shape)
         #######################################################################
         # the CNN works on a grid divisible by 2**n_upsamplings and the output
         # is cropped (centered) back to out_shape, like model_shapes/slices
@@ -46,7 +54,7 @@ class Generator2d(nn.Module):
         shape = [cd*math.ceil(n/cd) for n in out_shape]
         self.slices = [slice((s-n)//2, (s-n)//2 + n)
                        for s, n in zip(shape, out_shape)]
-        self.start_shape = (channels[0], shape[0]//cd, shape[1]//cd)
+        self.start_shape = (channels[0], *[s//cd for s in shape])
 
         fc_layers = []
         fc_units = [in_features] + list(fc_hiddens) + [math.prod(self.start_shape)]
@@ -57,16 +65,17 @@ class Generator2d(nn.Module):
         conv_layers = []
         for i in range(len(channels)-1):
             conv_layers += [
-                upsample(channels[i], channels[i+1], UP_TYPES[up], act)
+                upsample(channels[i], channels[i+1], UP_TYPES[up], act, dims)
                 ]
-        conv_layers += [nn.Conv2d(channels[-1], 1, 3, padding='same',
-                                  padding_mode='replicate')]
+        conv = nn.Conv3d if dims == 3 else nn.Conv2d
+        conv_layers += [conv(channels[-1], 1, 3, padding='same',
+                             padding_mode='replicate')]
         self.cnn = nn.Sequential(*conv_layers)
 
     def forward(self, u, mask=False):
         x = self.fcn(u).reshape(u.shape[0], *self.start_shape)
         x = self.cnn(x)
-        x = x[:, :, self.slices[0], self.slices[1]]
+        x = x[(slice(None), slice(None), *self.slices)]
         if mask:
             return torch.sigmoid(x)
         # "valved" leaky ReLU: leaky while training, ReLU in eval mode
@@ -74,8 +83,10 @@ class Generator2d(nn.Module):
 
 
 @torch.no_grad()
-def predict_fields(model, X, masker=None, batch_size=32):
-    """X: (N, in_features) -> (N, ny, nx) normalized temperature rise"""
+def predict_fields(model, X, masker=None, batch_size=None):
+    """X: (N, in_features) -> (N, ny, nx) or (N, nz, ny, nx) normalized temperature rise"""
+    if batch_size is None:
+        batch_size = 4 if len(model.slices) == 3 else 32
     out = []
     for i in range(0, len(X), batch_size):
         x = X[i:i+batch_size]

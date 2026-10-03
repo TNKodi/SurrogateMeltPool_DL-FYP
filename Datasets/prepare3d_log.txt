@@ -1,0 +1,15 @@
+166 runs (116 train / 25 val / 25 test), grid [50, 200, 500] -> [25, 100, 250] (pool 2), writing G:\Test\SurrogateMeltPool_DL\Datasets\Dataset_3d_pool2_cache
+  20/166 runs (28 s)
+  40/166 runs (61 s)
+  60/166 runs (90 s)
+  80/166 runs (117 s)
+  100/166 runs (147 s)
+  120/166 runs (182 s)
+  140/166 runs (213 s)
+  160/166 runs (242 s)
+  166/166 runs (251 s)
+
+runs cached: 166 | skipped: none
+T max after pooling: 1634 K (normalization T_max = 1700 K)
+melted voxels (T > 1670 K), all frames: full res 453,853, after pooling 0 (0 in full-res units, 0%)
+cache: 10.0 GB in G:\Test\SurrogateMeltPool_DL\Datasets\Dataset_3d_pool2_cache

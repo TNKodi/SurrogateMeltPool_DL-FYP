@@ -52,14 +52,23 @@ def parse_config(path):
     r0 = [num(v) for v in L['r0']]
     pos = [[num(a), num(b)] for a, b in L['local_poss']]
     spots = [(x, y, r, i*np.pi*r**2) for (x, y), r, i in zip(pos, r0, i0)]
+    # newer configs: scan_length sets the heating time (same track length for
+    # every speed) and cooling_time the total time; the simulator then ignores
+    # heating_time / total_time
+    heating, total = num(S['heating_time']), num(S['total_time'])
+    if S.get('scan_length') is not None:
+        heating = num(S['scan_length']) / num(L['speed'])
+    if S.get('cooling_time') is not None:
+        total = heating + num(S['cooling_time'])
     fixed = {
         'direction': num(L['direction']), 'x0': num(L['x0']), 'y0': num(L['y0']),
-        'heating_time': num(S['heating_time']), 'total_time': num(S['total_time']),
+        'heating_time': heating, 'total_time': total,
         'sampling_interval': num(G['sampling_interval']),
         'ambient_temp': num(S['ambient_temp']),
         'melt_pool_temp': num(S['melt_pool_temp']),
         'length': num(G['length']), 'width': num(G['width']),
         'dx': num(G['dx']), 'dy': num(G['dy']),
+        'dz': num(G['dz']) if G.get('dz') is not None else None,
         'metal': json.dumps(cfg.get('metal'), sort_keys=True),
         'fluid': json.dumps(cfg.get('fluid'), sort_keys=True),
     }
