@@ -1,0 +1,10 @@
+# Packages for the 2D simulation scripts (prepare_sims.py, TrainSims.py,
+# predict_sims.py, view_sim.py); tested with these versions on Python 3.13.
+# requirements.txt lists the versions for the original paper code.
+numpy>=2.5
+torch>=2.11
+pandas>=3.0
+pyyaml>=6.0
+numcodecs>=0.16
+matplotlib>=3.11
+tqdm>=4.67
